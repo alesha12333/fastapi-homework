@@ -1,0 +1,90 @@
+name: Docker API check
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start
+        run: docker compose up --build -d
+      - name: Verify API and persistent data
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          base = "http://127.0.0.1:8000"
+
+          def request(method, path, payload=None):
+              body = None if payload is None else json.dumps(payload).encode()
+              req = Request(base + path, data=body, method=method,
+                            headers={"Content-Type": "application/json"})
+              try:
+                  response = urlopen(req, timeout=5)
+              except HTTPError as error:
+                  response = error
+              with response:
+                  raw = response.read()
+                  data = json.loads(raw) if raw else None
+                  return response.status, data, response.headers
+
+          def wait_ready():
+              for attempt in range(60):
+                  try:
+                      if request("GET", "/advertisement")[0] == 200:
+                          return
+                  except (URLError, TimeoutError, ConnectionError):
+                      pass
+                  time.sleep(1)
+              raise RuntimeError("API did not start")
+
+          wait_ready()
+          payload = {"title": "Steel sheet", "description": "8 mm, 2 tons",
+                     "price": "75000.50", "author": "Aleksei"}
+          status, ad, headers = request("POST", "/advertisement", payload)
+          assert status == 201, (status, ad)
+          path = headers["Location"]
+          assert request("GET", path)[1] == ad
+          filters = urlencode({"title": "STEEL", "author": "aleksei",
+                               "description": "8 mm", "price": "75000.50",
+                               "min_price": "75000", "max_price": "76000",
+                               "created_at": ad["created_at"][:10]})
+          assert request("GET", "/advertisement?" + filters)[1] == [ad]
+          status, updated, _ = request("PATCH", path, {"price": "72000"})
+          assert status == 200 and updated["price"] == "72000", (status, updated)
+          assert updated["created_at"] == ad["created_at"]
+          assert request("POST", "/advertisement", {})[0] == 422
+          assert request("PATCH", path, {"price": -1})[0] == 422
+          assert request("PATCH", path, {"author": None})[0] == 422
+          subprocess.run(["docker", "compose", "down"], check=True)
+          subprocess.run(["docker", "compose", "up", "-d"], check=True)
+          wait_ready()
+          assert request("GET", path)[1] == updated
+          status, data, _ = request("DELETE", path)
+          assert status == 204 and data is None
+          assert request("GET", path)[0] == 404
+          assert request("DELETE", path)[0] == 404
+          assert request("GET", "/openapi.json")[0] == 200
+          with urlopen(base + "/docs", timeout=5) as response:
+              assert response.status == 200
+          print("PASS: Docker build, CRUD, search, validation, persistent volume, docs")
+          PY
+      - name: Show logs
+        if: always()
+        run: docker compose logs --no-color
+      - name: Clean up
+        if: always()
+        run: docker compose down -v
